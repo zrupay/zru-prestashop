@@ -29,7 +29,7 @@ In **Modules > Module Manager > Zru > Configure**:
 | Field | Description |
 |---|---|
 | Key | Public key of your Zru environment |
-| Secret Key | Secret key of your Zru environment |
+| Secret Key | Secret key of your Zru environment. It is write-only: once saved it is never shown again, and leaving the field blank keeps the stored one |
 | Title | Name of the payment option shown on the checkout page |
 | Description | Text shown with the payment option on the checkout page |
 | Image | URL of an image shown with the payment option (optional) |
@@ -43,7 +43,46 @@ The payment option only appears on the checkout when the module is fully configu
 
 1. On the payment step the customer selects the Zru payment option.
 2. The module creates a transaction in Zru with the full cart detail (every product with its quantity and price, gift wrapping, shipping and discounts) and redirects the customer to the Zru payment page (or shows it in an iframe).
-3. When the payment is completed, Zru notifies the shop server-to-server. The module verifies the notification signature, reads the transaction back from the Zru API and creates the order as **Payment accepted**. Repeated notifications are handled idempotently.
+3. When the payment is completed, Zru notifies the shop server-to-server. The module verifies the notification signature and creates the order as **Payment accepted**. Repeated or simultaneous notifications create a single order.
+4. The Zru sale ID (the one needed to refund the payment) is stored as the transaction ID of the order payment. The Zru transaction ID is kept in the order messages.
+
+Notification problems (invalid signature, amount mismatch, a second payment for an order that already exists) are written to **Advanced Parameters > Logs** with the `Zru:` prefix.
+
+## Adding your own values to `extra`
+
+The module sends the customer and address data in the `extra` field of the Zru transaction. Other modules can add their own values, without modifying this module, through the `actionZruExtraValues` hook:
+
+```php
+public function install()
+{
+    return parent::install() && $this->registerHook('actionZruExtraValues');
+}
+
+public function hookActionZruExtraValues($params)
+{
+    // $params['type']     'transaction'
+    // $params['cart']     Cart being paid
+    // $params['customer'] Customer of the cart
+    // $params['extra']    values already set by the Zru module (read-only)
+    return array(
+        'my_key' => 'my value',
+        'test' => array('label' => 'test', 'value' => 'test'),
+    );
+}
+```
+
+The returned keys are merged into `extra`. A value can be anything that can be encoded as JSON, nested arrays included. Keys already set by the Zru module cannot be overridden, and only `extra` can be changed.
+
+## Changelog
+
+### 1.1.0
+
+- New `actionZruExtraValues` hook to add values to the `extra` field of the transaction.
+- `extra` now includes first name, last name, phone, billing and shipping address, customer id and module version; each product sends its reference.
+- The secret key is write-only in the configuration form, and keys are trimmed when saved.
+- Notifications: validated by signature only, without requests to the Zru API; database lock per cart against duplicated orders, error logging and a warning when a cart is paid twice.
+- The Zru sale ID is stored in the order payment.
+- Timeouts in the calls to the Zru API.
 
 ## Support
 

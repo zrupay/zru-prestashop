@@ -27,18 +27,29 @@
  * to hola@zrupay.com so we can send you a copy immediately.
  */
 
+if (!defined('_PS_VERSION_')) {
+    exit();
+}
+
 require_once dirname(__FILE__) . '/../../lib/ZRU/ZRUClient.php';
 
 class ZruValidationModuleFrontController extends ModuleFrontController
 {
+    /** Seconds to wait for another notification of the same cart to finish */
+    const LOCK_TIMEOUT = 15;
+
     public $ssl = true;
+
+    /** @var string|null Name of the database lock held by this request */
+    private $lockName = null;
 
     /**
      * Server-to-server notification (IPN) sent by Zru.
      *
-     * The notification is authenticated by its signature (checkSignature) and,
-     * on top of that, status, amount and cart id are always read back from
-     * the Zru API using the merchant credentials.
+     * The notification is authenticated by its signature (checkSignature),
+     * computed with the secret key of the merchant. Status, amount, cart id
+     * and sale id are signed fields, so they are taken from the notification
+     * itself and no request is made to the Zru API.
      *
      * @see FrontController::postProcess()
      */
@@ -62,6 +73,7 @@ class ZruValidationModuleFrontController extends ModuleFrontController
             $validSignature = false;
         }
         if (!$validSignature) {
+            $this->log('notification with an invalid signature rejected.', 3);
             $this->exitWithResponse(400, 'Invalid notification signature.');
         }
 
@@ -69,47 +81,208 @@ class ZruValidationModuleFrontController extends ModuleFrontController
             $this->exitWithResponse(200, 'Notification ignored: not a transaction.');
         }
 
-        try {
-            $zruTransaction = $notificationData->getTransaction();
-        } catch (ZRU\ZRUError $e) {
-            $this->exitWithResponse(400, 'Unable to retrieve the transaction from Zru.');
+        /* Only a completed payment creates the order */
+        if ($notificationData->notification_type !== 'sale_created'
+            || !$notificationData->isStatusDone()
+            || !empty($notificationData->fail)) {
+            $this->exitWithResponse(200, 'Notification ignored: not a completed payment.');
         }
 
-        if (!$zruTransaction) {
-            $this->exitWithResponse(400, 'Invalid notification, nothing to do.');
-        }
+        $transactionId = (string) $notificationData->id;
+        $cartId = (int) $notificationData->order_id;
 
-        $cart = new Cart((int) $zruTransaction->order_id);
+        if (!is_numeric($notificationData->amount)) {
+            $this->log(sprintf('notification of the transaction %s without a valid amount.', $transactionId), 3, $cartId);
+            $this->exitWithResponse(400, 'Invalid notification amount.');
+        }
+        $amount = (float) $notificationData->amount;
+
+        $cart = new Cart($cartId);
         if (!Validate::isLoadedObject($cart)) {
+            $this->log(sprintf('unable to load the cart of the transaction %s.', $transactionId), 3);
             $this->exitWithResponse(400, 'Unable to load the cart of this transaction.');
         }
 
         $customer = new Customer((int) $cart->id_customer);
         if (!Validate::isLoadedObject($customer)) {
+            $this->log(sprintf('unable to load the customer of the transaction %s.', $transactionId), 3, $cartId);
             $this->exitWithResponse(400, 'Unable to load the customer of this transaction.');
         }
 
+        /* Sale id of the payment: it is the id needed to refund it later */
+        $saleId = (string) $notificationData->sale_id;
+
+        /* Two notifications of the same cart must not create two orders */
+        if (!$this->acquireLock($cartId)) {
+            $this->log('another notification of this cart is still being processed.', 2, $cartId);
+            $this->exitWithResponse(503, 'Another notification of this cart is being processed.');
+        }
+
         if ($cart->orderExists()) {
+            $this->warnIfDuplicatedPayment($cartId, $transactionId, $saleId);
             $this->exitWithResponse(200, 'Order already created for this cart.');
         }
 
-        if ($zruTransaction->status !== ZRU\NotificationData::STATUS_DONE) {
-            $this->exitWithResponse(200, 'Transaction not paid: no order created.');
+        $orderState = (int) Configuration::get('PS_OS_PAYMENT');
+        $cartCurrency = new Currency((int) $cart->id_currency);
+
+        /* Same context PaymentModule::validateOrder() works with */
+        $this->context->cart = $cart;
+        $this->context->customer = $customer;
+        $this->context->currency = $cartCurrency;
+        $this->context->language = new Language((int) $cart->id_lang);
+
+        /* PrestaShop itself creates the order as "Payment error" when the
+           amount paid differs from the cart total; leave a trace of it. */
+        $cartTotal = (float) $cart->getOrderTotal(true, Cart::BOTH);
+        if (number_format($cartTotal, 2, '.', '') !== number_format($amount, 2, '.', '')) {
+            $this->log(sprintf(
+                'transaction %s paid %s but the cart total is %s.',
+                $transactionId,
+                number_format($amount, 2, '.', ''),
+                number_format($cartTotal, 2, '.', '')
+            ), 3, $cartId);
         }
 
-        $this->module->validateOrder(
-            (int) $cart->id,
-            (int) Configuration::get('PS_OS_PAYMENT'),
-            (float) $zruTransaction->total_price,
-            $this->module->displayName,
-            'Zru transaction ID: ' . $zruTransaction->id,
-            array('transaction_id' => $zruTransaction->id),
-            (int) $cart->id_currency,
-            false,
-            $customer->secure_key
-        );
+        try {
+            $this->module->validateOrder(
+                (int) $cart->id,
+                $orderState,
+                $amount,
+                $this->module->displayName,
+                sprintf('Zru transaction ID: %s. Zru sale ID: %s.', $transactionId, $saleId !== '' ? $saleId : '-'),
+                /* The order payment keeps the sale id: it is what a refund needs */
+                array('transaction_id' => $saleId !== '' ? $saleId : $transactionId),
+                (int) $cart->id_currency,
+                false,
+                $customer->secure_key
+            );
+        } catch (\Exception $e) {
+            /* Another process may have created the order in the meantime */
+            if ($cart->orderExists()) {
+                $this->exitWithResponse(200, 'Order already created for this cart.');
+            }
+            $this->log(sprintf(
+                'unable to create the order of the transaction %s (%s).',
+                $transactionId,
+                $e->getMessage()
+            ), 4, $cartId);
+            $this->exitWithResponse(500, 'Unable to create the order.');
+        }
 
         $this->exitWithResponse(200, 'OK');
+    }
+
+    /**
+     * A completed payment arrives for a cart that already has an order. When
+     * it is not the payment registered in that order, the customer has paid
+     * the same cart twice (two payment pages opened): leave a trace so the
+     * merchant can refund it.
+     *
+     * @param int $cartId
+     * @param string $transactionId
+     * @param string $saleId
+     */
+    private function warnIfDuplicatedPayment($cartId, $transactionId, $saleId)
+    {
+        if ($saleId === '') {
+            return;
+        }
+
+        $orderId = (int) Order::getIdByCartId((int) $cartId);
+        $order = new Order($orderId);
+        if (!Validate::isLoadedObject($order)) {
+            return;
+        }
+
+        foreach ($order->getOrderPaymentCollection() as $orderPayment) {
+            if (in_array($orderPayment->transaction_id, array($saleId, $transactionId), true)) {
+                return;
+            }
+        }
+
+        PrestaShopLogger::addLog(
+            sprintf(
+                'Zru: possible duplicated payment. The order already exists and a second payment has been received'
+                . ' (transaction %s, sale %s). Check it in your Zru panel and refund it if needed.',
+                $transactionId,
+                $saleId
+            ),
+            3,
+            null,
+            'Order',
+            $orderId,
+            true
+        );
+    }
+
+    /**
+     * Named database lock, so two simultaneous notifications of the same cart
+     * are processed one after the other.
+     *
+     * @param int $cartId
+     * @return bool
+     */
+    private function acquireLock($cartId)
+    {
+        $name = 'zru_cart_' . (int) $this->context->shop->id . '_' . (int) $cartId;
+        try {
+            $acquired = Db::getInstance()->getValue(
+                'SELECT GET_LOCK(\'' . pSQL(_DB_PREFIX_ . $name) . '\', ' . (int) self::LOCK_TIMEOUT . ')',
+                false
+            );
+        } catch (\Exception $e) {
+            /* Locks unavailable: carry on, orderExists() is still checked */
+            return true;
+        }
+
+        /* false/null: the database could not run GET_LOCK, carry on as above */
+        if ($acquired === false || $acquired === null) {
+            return true;
+        }
+        if ((int) $acquired !== 1) {
+            return false;
+        }
+        $this->lockName = _DB_PREFIX_ . $name;
+
+        return true;
+    }
+
+    private function releaseLock()
+    {
+        if ($this->lockName === null) {
+            return;
+        }
+        try {
+            Db::getInstance()->getValue('SELECT RELEASE_LOCK(\'' . pSQL($this->lockName) . '\')', false);
+        } catch (\Exception $e) {
+            /* The lock is released anyway when the connection is closed */
+        }
+        $this->lockName = null;
+    }
+
+    /**
+     * Write to the PrestaShop logs (Advanced parameters > Logs). It never
+     * interrupts the notification.
+     *
+     * @param string $message
+     * @param int $severity 1 info, 2 warning, 3 error, 4 critical
+     * @param int|null $cartId
+     */
+    private function log($message, $severity, $cartId = null)
+    {
+        try {
+            PrestaShopLogger::addLog(
+                'Zru: ' . Tools::substr(strip_tags((string) $message), 0, 500),
+                (int) $severity,
+                null,
+                $cartId ? 'Cart' : null,
+                $cartId ? (int) $cartId : null,
+                true
+            );
+        } catch (\Exception $e) {
+            /* Ignored on purpose: a logging failure must not change the response */
+        }
     }
 
     /**
@@ -118,6 +291,7 @@ class ZruValidationModuleFrontController extends ModuleFrontController
      */
     private function exitWithResponse($httpCode, $message)
     {
+        $this->releaseLock();
         http_response_code($httpCode);
         header('Content-Type: text/plain; charset=utf-8');
         exit($message);

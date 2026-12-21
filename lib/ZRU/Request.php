@@ -23,6 +23,8 @@ class APIRequest
 
     const AUTHORIZATION_HEADER  = 'AppKeys';
     CONST API_URL               = 'api.zrupay.com/v1';
+    const CONNECT_TIMEOUT       = 10;  // Seconds to wait while connecting to the API
+    const TIMEOUT               = 60;  // Seconds to wait for the whole request
 
     /**
      * @param string   $key
@@ -98,6 +100,8 @@ class APIRequest
         curl_setopt($ch, CURLOPT_CUSTOMREQUEST, $method);
         curl_setopt($ch, CURLOPT_HTTPHEADER, $headers);
         curl_setopt($ch, CURLOPT_RETURNTRANSFER, TRUE); 
+        curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, self::CONNECT_TIMEOUT);
+        curl_setopt($ch, CURLOPT_TIMEOUT, self::TIMEOUT);
 
         if ($data !== null) {
             $payload = json_encode($data);

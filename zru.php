@@ -51,7 +51,7 @@ class Zru extends PaymentModule
     {
         $this->name = 'zru';
         $this->tab = 'payments_gateways';
-        $this->version = '1.0.0';
+        $this->version = '1.1.0';
         $this->author = 'Zru';
         $this->module_key = '26f33953dc3c6c678b10fb0314dc92b2';
         $this->currencies = true;
@@ -119,10 +119,12 @@ class Zru extends PaymentModule
     {
         $this->postErrors = array();
         if (Tools::isSubmit('submitUpdate')) {
-            if (!Tools::getValue('ZRU_KEY')) {
+            if (trim((string) Tools::getValue('ZRU_KEY')) === '') {
                 $this->postErrors[] = $this->l('The "Key" field is required.');
             }
-            if (!Tools::getValue('ZRU_SECRET_KEY')) {
+            /* The secret key is write-only: an empty value keeps the stored one,
+               so it is only required while there is none configured. */
+            if (trim((string) Tools::getValue('ZRU_SECRET_KEY')) === '' && !Configuration::get('ZRU_SECRET_KEY')) {
                 $this->postErrors[] = $this->l('The "Secret Key" field is required.');
             }
             if (!Tools::getValue('ZRU_TITLE')) {
@@ -145,8 +147,13 @@ class Zru extends PaymentModule
             $this->postValidation();
 
             if (!count($this->postErrors)) {
-                Configuration::updateValue('ZRU_KEY', Tools::getValue('ZRU_KEY'));
-                Configuration::updateValue('ZRU_SECRET_KEY', Tools::getValue('ZRU_SECRET_KEY'));
+                Configuration::updateValue('ZRU_KEY', trim((string) Tools::getValue('ZRU_KEY')));
+                /* Write-only secret key: the form never preloads it, so an empty
+                   submission means "keep the current one". */
+                $secretKey = trim((string) Tools::getValue('ZRU_SECRET_KEY'));
+                if ($secretKey !== '') {
+                    Configuration::updateValue('ZRU_SECRET_KEY', $secretKey);
+                }
                 Configuration::updateValue('ZRU_TITLE', Tools::getValue('ZRU_TITLE'));
                 Configuration::updateValue('ZRU_DESCRIPTION', Tools::getValue('ZRU_DESCRIPTION'));
                 Configuration::updateValue('ZRU_IFRAME', Tools::getValue('ZRU_IFRAME') ? 'active' : '');
@@ -169,6 +176,8 @@ class Zru extends PaymentModule
      */
     private function renderForm()
     {
+        $hasSecretKey = (string) Configuration::get('ZRU_SECRET_KEY') !== '';
+
         $fieldsForm = array(
             'form' => array(
                 'legend' => array(
@@ -184,10 +193,13 @@ class Zru extends PaymentModule
                         'required' => true,
                     ),
                     array(
-                        'type' => 'text',
+                        'type' => 'password',
                         'label' => $this->l('Secret Key'),
                         'name' => 'ZRU_SECRET_KEY',
-                        'required' => true,
+                        'desc' => $hasSecretKey
+                            ? $this->l('A secret key is already configured. Leave this field blank to keep it.')
+                            : $this->l('Enter the secret key of your Zru environment.'),
+                        'required' => !$hasSecretKey,
                     ),
                     array(
                         'type' => 'text',
@@ -245,7 +257,8 @@ class Zru extends PaymentModule
         $helper->submit_action = 'submitUpdate';
         $helper->fields_value = array(
             'ZRU_KEY' => Tools::getValue('ZRU_KEY', Configuration::get('ZRU_KEY')),
-            'ZRU_SECRET_KEY' => Tools::getValue('ZRU_SECRET_KEY', Configuration::get('ZRU_SECRET_KEY')),
+            /* The stored secret key is never sent back to the browser */
+            'ZRU_SECRET_KEY' => '',
             'ZRU_TITLE' => Tools::getValue('ZRU_TITLE', Configuration::get('ZRU_TITLE')),
             'ZRU_DESCRIPTION' => Tools::getValue('ZRU_DESCRIPTION', Configuration::get('ZRU_DESCRIPTION')),
             'ZRU_ICON' => Tools::getValue('ZRU_ICON', Configuration::get('ZRU_ICON')),

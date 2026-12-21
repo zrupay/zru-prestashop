@@ -27,6 +27,10 @@
  * to hola@zrupay.com so we can send you a copy immediately.
  */
 
+if (!defined('_PS_VERSION_')) {
+    exit();
+}
+
 require_once dirname(__FILE__) . '/../../lib/ZRU/ZRUClient.php';
 
 class ZruPaymentModuleFrontController extends ModuleFrontController
@@ -132,12 +136,17 @@ class ZruPaymentModuleFrontController extends ModuleFrontController
             $quantity = (int) $cartProduct['cart_quantity'];
             $unitPrice = Tools::ps_round((float) $cartProduct['price_wt'], $precision);
 
+            $product = array(
+                'name' => Tools::substr($name, 0, 100),
+                'price' => $unitPrice,
+            );
+            if (!empty($cartProduct['reference'])) {
+                $product['description'] = Tools::substr($cartProduct['reference'], 0, 100);
+            }
+
             $products[] = array(
                 'amount' => $quantity,
-                'product' => array(
-                    'name' => Tools::substr($name, 0, 100),
-                    'price' => $unitPrice,
-                ),
+                'product' => $product,
             );
             $itemsTotal += $unitPrice * $quantity;
         }
@@ -174,10 +183,7 @@ class ZruPaymentModuleFrontController extends ModuleFrontController
             'notify_url' => $url['notify'],
             'language' => $language->iso_code,
             'products' => $products,
-            'extra' => array(
-                'email' => $customer->email,
-                'full_name' => $customer->firstname . ' ' . $customer->lastname,
-            ),
+            'extra' => $this->buildExtra($cart, $customer),
         );
 
         if ($shippingValue > 0) {
@@ -200,5 +206,108 @@ class ZruPaymentModuleFrontController extends ModuleFrontController
         }
 
         return $payload;
+    }
+
+    /**
+     * Build the "extra" field of the transaction: customer and address data,
+     * plus the values added by other modules through the actionZruExtraValues
+     * hook.
+     *
+     * @param Cart $cart
+     * @param Customer $customer
+     * @return array
+     */
+    private function buildExtra($cart, $customer)
+    {
+        $extra = array(
+            'email' => $customer->email,
+            'first_name' => $customer->firstname,
+            'last_name' => $customer->lastname,
+            'user_id' => (string) $customer->id,
+        );
+
+        $billing = new Address((int) $cart->id_address_invoice);
+        if (Validate::isLoadedObject($billing)) {
+            $phone = preg_replace('/\D/', '', (string) ($billing->phone_mobile ? $billing->phone_mobile : $billing->phone));
+            $country = (string) Country::getIsoById((int) $billing->id_country);
+            $extra['phone_number'] = $phone;
+            $extra['country'] = $country;
+            $extra['billing_street_name'] = $billing->address1;
+            $extra['billing_postal_code'] = $billing->postcode;
+            $extra['billing_country_code'] = $country;
+            $extra['billing_city'] = $billing->city;
+            $extra['billing_province'] = $billing->id_state ? (string) State::getNameById((int) $billing->id_state) : '';
+        }
+
+        $shipping = new Address((int) $cart->id_address_delivery);
+        if (Validate::isLoadedObject($shipping)) {
+            $extra['shipping_street_name'] = $shipping->address1;
+            $extra['shipping_postal_code'] = $shipping->postcode;
+            $extra['shipping_country_code'] = (string) Country::getIsoById((int) $shipping->id_country);
+            $extra['shipping_city'] = $shipping->city;
+            $extra['shipping_province'] = $shipping->id_state ? (string) State::getNameById((int) $shipping->id_state) : '';
+        }
+
+        $extra['zru_lib'] = array(
+            'name' => 'prestashop',
+            'version' => $this->module->version,
+        );
+
+        return $this->addHookExtraValues($extra, $cart, $customer);
+    }
+
+    /**
+     * Let other modules add their own values to "extra" without modifying
+     * this module. A module hooked to actionZruExtraValues returns an array
+     * of key => value pairs:
+     *
+     *     public function hookActionZruExtraValues($params)
+     *     {
+     *         return array(
+     *             'my_key' => 'my value',
+     *             'test' => array('label' => 'test', 'value' => 'test'),
+     *         );
+     *     }
+     *
+     * The values set by this module cannot be overridden, and only "extra" can
+     * be changed: amounts, urls and products are out of reach of the hook.
+     *
+     * @param array $extra values already set by this module
+     * @param Cart $cart
+     * @param Customer $customer
+     * @return array
+     */
+    private function addHookExtraValues(array $extra, $cart, $customer)
+    {
+        $hookValues = Hook::exec('actionZruExtraValues', array(
+            'type' => 'transaction',
+            'cart' => $cart,
+            'customer' => $customer,
+            'extra' => $extra,
+        ), null, true);
+
+        if (!is_array($hookValues)) {
+            return $extra;
+        }
+
+        foreach ($hookValues as $moduleValues) {
+            if (!is_array($moduleValues)) {
+                continue;
+            }
+            foreach ($moduleValues as $key => $value) {
+                $key = (string) $key;
+                if ($key === '' || array_key_exists($key, $extra)) {
+                    continue;
+                }
+                /* Any value is accepted (scalars, nested arrays...) as long
+                   as it can be sent as JSON */
+                if (json_encode($value) === false) {
+                    continue;
+                }
+                $extra[$key] = $value;
+            }
+        }
+
+        return $extra;
     }
 }

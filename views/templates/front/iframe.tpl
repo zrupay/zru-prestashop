@@ -28,5 +28,5 @@
 
 {extends file='page.tpl'}
 {block name='page_content'}
-  <iframe src="{$url|escape:'htmlall'}" frameBorder="0" width="100%" height="500" allow="payment *" sandbox="allow-forms allow-popups allow-same-origin allow-scripts allow-top-navigation allow-popups-to-escape-sandbox"></iframe>
+  <iframe src="{$url|escape:'htmlall'}" frameBorder="0" width="100%" height="700" allow="payment *" sandbox="allow-forms allow-popups allow-same-origin allow-scripts allow-top-navigation allow-popups-to-escape-sandbox"></iframe>
 {/block}
