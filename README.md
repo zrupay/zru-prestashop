@@ -34,6 +34,7 @@ In **Modules > Module Manager > Zru > Configure**:
 | Description | Text shown with the payment option on the checkout page |
 | Image | URL of an image shown with the payment option (optional) |
 | IFrame | Show the Zru payment page embedded in the shop instead of redirecting |
+| Refund in Zru | Refund the payment in Zru when a credit slip is created for the order (enabled by default) |
 
 You can find the credentials of your environment in your Zru panel, under the environment settings.
 
@@ -47,6 +48,17 @@ The payment option only appears on the checkout when the module is fully configu
 4. The Zru sale ID (the one needed to refund the payment) is stored as the transaction ID of the order payment. The Zru transaction ID is kept in the order messages.
 
 Notification problems (invalid signature, amount mismatch, a second payment for an order that already exists) are written to **Advanced Parameters > Logs** with the `Zru:` prefix.
+
+## Refunds
+
+Refunds use the native refund tools of PrestaShop. In the order page of the back office use **Partial refund**, **Standard refund** or **Return products**: when PrestaShop creates the credit slip, the module refunds that amount (products and shipping, tax included) in Zru.
+
+- The result is shown at the top of the order page and written to the logs.
+- Zru then notifies the shop, and the module registers the refund in the order as a negative payment. When the whole payment has been refunded the order changes to **Refunded**. Refunds made from the Zru panel are registered in the same way, although they do not create a credit slip.
+- If you choose to compensate the customer with a **voucher**, no money is refunded in Zru.
+- If Zru rejects the refund, the credit slip stays created in PrestaShop but no money is refunded: the error is shown and logged so you can solve it.
+- Set **Refund in Zru** to disabled to create credit slips without refunding the payment.
+- Orders paid with a module version older than 1.1.0 cannot be refunded from PrestaShop: refund them from the Zru panel.
 
 ## Adding your own values to `extra`
 
@@ -74,6 +86,11 @@ public function hookActionZruExtraValues($params)
 The returned keys are merged into `extra`. A value can be anything that can be encoded as JSON, nested arrays included. Keys already set by the Zru module cannot be overridden, and only `extra` can be changed.
 
 ## Changelog
+
+### 1.2.0
+
+- Refunds from the native refund tools of PrestaShop: the payment is refunded in Zru when a credit slip is created, and the `sale_refund` notification registers it in the order.
+- New "Refund in Zru" setting.
 
 ### 1.1.0
 

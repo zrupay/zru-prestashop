@@ -81,6 +81,11 @@ class ZruValidationModuleFrontController extends ModuleFrontController
             $this->exitWithResponse(200, 'Notification ignored: not a transaction.');
         }
 
+        /* A refund, made from PrestaShop or from the Zru panel */
+        if ($notificationData->notification_type === 'sale_refund') {
+            $this->processRefund($notificationData);
+        }
+
         /* Only a completed payment creates the order */
         if ($notificationData->notification_type !== 'sale_created'
             || !$notificationData->isStatusDone()
@@ -171,6 +176,119 @@ class ZruValidationModuleFrontController extends ModuleFrontController
         }
 
         $this->exitWithResponse(200, 'OK');
+    }
+
+    /**
+     * Register a refund in the order: a negative payment with the sale id
+     * and, once the whole payment has been refunded, the "Refunded" status.
+     *
+     * @param ZRU\NotificationData $notificationData signature already verified
+     */
+    private function processRefund($notificationData)
+    {
+        if (!empty($notificationData->fail) || !$notificationData->isSaleRefund()) {
+            $this->exitWithResponse(200, 'Notification ignored: not a completed refund.');
+        }
+
+        $saleId = (string) $notificationData->sale_id;
+        $cartId = (int) $notificationData->order_id;
+
+        if ($saleId === '' || !is_numeric($notificationData->amount) || (float) $notificationData->amount <= 0) {
+            $this->log(sprintf('refund notification of the sale %s without a valid amount.', $saleId), 3, $cartId);
+            $this->exitWithResponse(400, 'Invalid refund notification.');
+        }
+        $amount = (float) Tools::ps_round((float) $notificationData->amount, 2);
+
+        if (!$this->acquireLock($cartId)) {
+            $this->log('another notification of this cart is still being processed.', 2, $cartId);
+            $this->exitWithResponse(503, 'Another notification of this cart is being processed.');
+        }
+
+        $order = new Order((int) Order::getIdByCartId($cartId));
+        if (!Validate::isLoadedObject($order) || $order->module !== $this->module->name) {
+            $this->log(sprintf('refund of the sale %s received for a cart without a Zru order.', $saleId), 3, $cartId);
+            $this->exitWithResponse(400, 'Unable to load the order of this refund.');
+        }
+
+        $payments = $this->module->getOrderPaymentTotals($order);
+        if ($payments['sale_id'] !== $saleId) {
+            $this->logOrder(sprintf('refund received for the sale %s, which is not the payment of this order.', $saleId), 3, $order);
+            $this->exitWithResponse(400, 'The refund does not belong to the payment of this order.');
+        }
+
+        /* A refund notification has no id of its own: one sent again cannot
+           be told apart from a new refund, but it can never exceed the payment. */
+        $refunded = Tools::ps_round($payments['refunded'] + $amount, 2);
+        if ($refunded > $payments['paid']) {
+            $this->logOrder(sprintf(
+                'refund of %s ignored: with it the refunds (%s) would exceed the amount paid (%s).'
+                . ' It is probably a notification sent again.',
+                number_format($amount, 2, '.', ''),
+                number_format($refunded, 2, '.', ''),
+                number_format($payments['paid'], 2, '.', '')
+            ), 2, $order);
+            $this->exitWithResponse(200, 'Refund ignored: it exceeds the amount paid.');
+        }
+
+        try {
+            $currency = new Currency((int) $order->id_currency);
+
+            $orderPayment = new OrderPayment();
+            $orderPayment->order_reference = $order->reference;
+            $orderPayment->id_currency = (int) $order->id_currency;
+            $orderPayment->conversion_rate = Validate::isLoadedObject($currency) ? (float) $currency->conversion_rate : 1;
+            $orderPayment->payment_method = $this->module->displayName;
+            $orderPayment->transaction_id = $saleId;
+            $orderPayment->amount = -$amount;
+            $orderPayment->date_add = date('Y-m-d H:i:s');
+            if (!$orderPayment->add()) {
+                throw new \Exception('the refund payment could not be saved');
+            }
+
+            if ($refunded >= $payments['paid']) {
+                $refundState = (int) Configuration::get('PS_OS_REFUND');
+                if ($refundState && (int) $order->getCurrentState() !== $refundState) {
+                    $order->setCurrentState($refundState);
+                }
+            }
+        } catch (\Exception $e) {
+            $this->logOrder(sprintf(
+                'unable to register the refund of %s (%s).',
+                number_format($amount, 2, '.', ''),
+                $e->getMessage()
+            ), 4, $order);
+            $this->exitWithResponse(500, 'Unable to register the refund.');
+        }
+
+        $this->logOrder(sprintf(
+            'refund of %s registered (sale %s).',
+            number_format($amount, 2, '.', ''),
+            $saleId
+        ), 1, $order);
+        $this->exitWithResponse(200, 'OK');
+    }
+
+    /**
+     * Same as log(), attached to an order.
+     *
+     * @param string $message
+     * @param int $severity
+     * @param Order $order
+     */
+    private function logOrder($message, $severity, $order)
+    {
+        try {
+            PrestaShopLogger::addLog(
+                'Zru: ' . Tools::substr(strip_tags((string) $message), 0, 500),
+                (int) $severity,
+                null,
+                'Order',
+                (int) $order->id,
+                true
+            );
+        } catch (\Exception $e) {
+            /* Ignored on purpose: a logging failure must not change the response */
+        }
     }
 
     /**

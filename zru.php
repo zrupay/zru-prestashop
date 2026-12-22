@@ -51,7 +51,7 @@ class Zru extends PaymentModule
     {
         $this->name = 'zru';
         $this->tab = 'payments_gateways';
-        $this->version = '1.1.0';
+        $this->version = '1.2.0';
         $this->author = 'Zru';
         $this->module_key = '26f33953dc3c6c678b10fb0314dc92b2';
         $this->currencies = true;
@@ -92,6 +92,8 @@ class Zru extends PaymentModule
             && Configuration::updateValue('ZRU_DESCRIPTION', '')
             && Configuration::updateValue('ZRU_IFRAME', '')
             && Configuration::updateValue('ZRU_ICON', '')
+            && Configuration::updateValue('ZRU_REFUND', 'active')
+            && $this->registerHook('actionOrderSlipAdd')
             && $this->registerHook('paymentOptions')
             && $this->registerHook('displayPaymentReturn');
     }
@@ -109,6 +111,7 @@ class Zru extends PaymentModule
             && Configuration::deleteByName('ZRU_DESCRIPTION')
             && Configuration::deleteByName('ZRU_IFRAME')
             && Configuration::deleteByName('ZRU_ICON')
+            && Configuration::deleteByName('ZRU_REFUND')
             && parent::uninstall();
     }
 
@@ -158,6 +161,7 @@ class Zru extends PaymentModule
                 Configuration::updateValue('ZRU_DESCRIPTION', Tools::getValue('ZRU_DESCRIPTION'));
                 Configuration::updateValue('ZRU_IFRAME', Tools::getValue('ZRU_IFRAME') ? 'active' : '');
                 Configuration::updateValue('ZRU_ICON', Tools::getValue('ZRU_ICON'));
+                Configuration::updateValue('ZRU_REFUND', Tools::getValue('ZRU_REFUND') ? 'active' : '');
                 $output .= $this->displayConfirmation($this->l('Settings updated'));
             } else {
                 foreach ($this->postErrors as $err) {
@@ -240,6 +244,25 @@ class Zru extends PaymentModule
                             ),
                         ),
                     ),
+                    array(
+                        'type' => 'switch',
+                        'label' => $this->l('Refund in Zru'),
+                        'name' => 'ZRU_REFUND',
+                        'is_bool' => true,
+                        'desc' => $this->l('Refund the payment in Zru when a credit slip is created for the order (partial refund or product return). Credit slips compensated with a voucher are never refunded.'),
+                        'values' => array(
+                            array(
+                                'id' => 'refund_on',
+                                'value' => 1,
+                                'label' => $this->l('Enabled'),
+                            ),
+                            array(
+                                'id' => 'refund_off',
+                                'value' => 0,
+                                'label' => $this->l('Disabled'),
+                            ),
+                        ),
+                    ),
                 ),
                 'submit' => array(
                     'title' => $this->l('Save'),
@@ -263,6 +286,7 @@ class Zru extends PaymentModule
             'ZRU_DESCRIPTION' => Tools::getValue('ZRU_DESCRIPTION', Configuration::get('ZRU_DESCRIPTION')),
             'ZRU_ICON' => Tools::getValue('ZRU_ICON', Configuration::get('ZRU_ICON')),
             'ZRU_IFRAME' => Tools::getValue('ZRU_IFRAME', Configuration::get('ZRU_IFRAME') == 'active' ? 1 : 0),
+            'ZRU_REFUND' => Tools::getValue('ZRU_REFUND', Configuration::get('ZRU_REFUND') == 'active' ? 1 : 0),
         );
 
         return $helper->generateForm(array($fieldsForm));
@@ -320,6 +344,222 @@ class Zru extends PaymentModule
         ));
 
         return $this->display(__FILE__, 'views/templates/hook/payment_return.tpl');
+    }
+
+    /**
+     * PrestaShop has created a credit slip (partial refund, standard refund or
+     * product return) for an order: refund that amount in Zru.
+     *
+     * The refund is only requested here. It is registered in the order (negative
+     * payment, "Refunded" status) by the sale_refund notification Zru sends,
+     * so refunds made from the Zru panel are registered in the same way.
+     *
+     * @param array $params order, productList, qtyList
+     */
+    public function hookActionOrderSlipAdd($params)
+    {
+        if (Configuration::get('ZRU_REFUND') != 'active' || !isset($params['order'])) {
+            return;
+        }
+
+        $order = $params['order'];
+        if (!Validate::isLoadedObject($order) || $order->module !== $this->name) {
+            return;
+        }
+
+        /* Only an employee logged in the back office can trigger a refund */
+        $employee = $this->context->employee;
+        if (!Validate::isLoadedObject($employee) || !$employee->isLoggedBack()) {
+            return;
+        }
+
+        /* The merchant compensates the customer with a voucher: no money goes back */
+        if ($this->isVoucherRefund()) {
+            return;
+        }
+
+        $amount = $this->getLastOrderSlipAmount($order);
+        if ($amount <= 0) {
+            return;
+        }
+
+        $payments = $this->getOrderPaymentTotals($order);
+        if ($payments['sale_id'] === '') {
+            $this->reportRefund($order, $this->l('The refund has not been sent to Zru: the order has no Zru payment.'), true);
+            return;
+        }
+
+        $refundable = Tools::ps_round($payments['paid'] - $payments['refunded'], 2);
+        if ($refundable <= 0) {
+            $this->reportRefund($order, $this->l('The refund has not been sent to Zru: the payment is already fully refunded.'), true);
+            return;
+        }
+        if ($amount > $refundable) {
+            $amount = $refundable;
+        }
+
+        if (!$this->isPayment()) {
+            $this->reportRefund($order, $this->l('The refund has not been sent to Zru: the module configuration is incomplete.'), true);
+            return;
+        }
+
+        try {
+            $zru = new ZRU\ZRUClient(Configuration::get('ZRU_KEY'), Configuration::get('ZRU_SECRET_KEY'));
+            $result = $zru->Sale(array('id' => $payments['sale_id']))->refund(array('amount' => $amount));
+        } catch (\Exception $e) {
+            $this->reportRefund($order, sprintf(
+                $this->l('Zru has rejected the refund of %1$s: %2$s. The credit slip has been created but no money has been refunded.'),
+                number_format($amount, 2, '.', ''),
+                Tools::substr(strip_tags((string) $e), 0, 300)
+            ), true);
+
+            return;
+        }
+
+        if (is_object($result) && isset($result->success) && !$result->success) {
+            $this->reportRefund($order, sprintf(
+                $this->l('Zru has rejected the refund of %1$s: %2$s. The credit slip has been created but no money has been refunded.'),
+                number_format($amount, 2, '.', ''),
+                Tools::substr(strip_tags(json_encode($result)), 0, 300)
+            ), true);
+
+            return;
+        }
+
+        $this->reportRefund($order, sprintf(
+            $this->l('Refund of %s sent to Zru.'),
+            number_format($amount, 2, '.', '')
+        ), false);
+    }
+
+    /**
+     * The credit slip being created is compensated with a voucher.
+     *
+     * @return bool
+     */
+    private function isVoucherRefund()
+    {
+        /* Legacy order page (PrestaShop 1.7.6) */
+        if (Tools::getValue('generateDiscountRefund') || Tools::getValue('generateDiscount')) {
+            return true;
+        }
+
+        /* Order page of PrestaShop 1.7.7 and later */
+        $cancelProduct = Tools::getValue('cancel_product');
+
+        return is_array($cancelProduct) && !empty($cancelProduct['voucher']);
+    }
+
+    /**
+     * Amount, tax included, of the credit slip just created for the order.
+     *
+     * @param Order $order
+     * @return float
+     */
+    private function getLastOrderSlipAmount($order)
+    {
+        $slip = Db::getInstance()->getRow(
+            'SELECT `total_products_tax_incl`, `total_shipping_tax_incl`
+            FROM `' . _DB_PREFIX_ . 'order_slip`
+            WHERE `id_order` = ' . (int) $order->id . '
+            ORDER BY `id_order_slip` DESC',
+            false
+        );
+        if (!is_array($slip)) {
+            return 0.0;
+        }
+
+        return (float) Tools::ps_round(
+            (float) $slip['total_products_tax_incl'] + (float) $slip['total_shipping_tax_incl'],
+            2
+        );
+    }
+
+    /**
+     * Zru payment of an order: sale id, amount paid and amount already
+     * refunded. Refunds are stored as negative payments of the same sale.
+     *
+     * @param Order $order
+     * @return array sale_id, paid, refunded
+     */
+    public function getOrderPaymentTotals($order)
+    {
+        $totals = array('sale_id' => '', 'paid' => 0.0, 'refunded' => 0.0);
+
+        foreach ($order->getOrderPaymentCollection() as $orderPayment) {
+            $transactionId = (string) $orderPayment->transaction_id;
+            if ($transactionId === '') {
+                continue;
+            }
+            if ($totals['sale_id'] === '' && (float) $orderPayment->amount > 0) {
+                $totals['sale_id'] = $transactionId;
+            }
+            if ($transactionId !== $totals['sale_id']) {
+                continue;
+            }
+            if ((float) $orderPayment->amount > 0) {
+                $totals['paid'] += (float) $orderPayment->amount;
+            } else {
+                $totals['refunded'] -= (float) $orderPayment->amount;
+            }
+        }
+
+        $totals['paid'] = (float) Tools::ps_round($totals['paid'], 2);
+        $totals['refunded'] = (float) Tools::ps_round($totals['refunded'], 2);
+
+        return $totals;
+    }
+
+    /**
+     * Tell the employee what happened with the refund and leave a trace in
+     * the PrestaShop logs.
+     *
+     * @param Order $order
+     * @param string $message
+     * @param bool $isError
+     */
+    private function reportRefund($order, $message, $isError)
+    {
+        try {
+            PrestaShopLogger::addLog('Zru: ' . $message, $isError ? 3 : 1, null, 'Order', (int) $order->id, true);
+        } catch (\Exception $e) {
+            /* Ignored on purpose: a logging failure must not break the credit slip */
+        }
+
+        $message = 'Zru: ' . $message;
+
+        /* Order page of PrestaShop 1.7.7 and later (Symfony) */
+        try {
+            if (class_exists('\\PrestaShop\\PrestaShop\\Adapter\\SymfonyContainer')) {
+                $container = \PrestaShop\PrestaShop\Adapter\SymfonyContainer::getInstance();
+                if ($container) {
+                    $session = null;
+                    if ($container->has('request_stack')
+                        && method_exists($container->get('request_stack'), 'getSession')) {
+                        $session = $container->get('request_stack')->getSession();
+                    } elseif ($container->has('session')) {
+                        $session = $container->get('session');
+                    }
+                    if ($session) {
+                        $session->getFlashBag()->add($isError ? 'error' : 'success', $message);
+
+                        return;
+                    }
+                }
+            }
+        } catch (\Throwable $e) {
+            /* Fall back to the legacy controller below */
+        }
+
+        /* Legacy order page (PrestaShop 1.7.6) */
+        $controller = $this->context->controller;
+        if (is_object($controller)) {
+            if ($isError && isset($controller->errors) && is_array($controller->errors)) {
+                $controller->errors[] = $message;
+            } elseif (!$isError && isset($controller->confirmations) && is_array($controller->confirmations)) {
+                $controller->confirmations[] = $message;
+            }
+        }
     }
 
     /**
