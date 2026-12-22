@@ -93,6 +93,7 @@ class Zru extends PaymentModule
             && Configuration::updateValue('ZRU_IFRAME', '')
             && Configuration::updateValue('ZRU_ICON', '')
             && Configuration::updateValue('ZRU_REFUND', 'active')
+            && $this->installRefundTable()
             && $this->registerHook('actionOrderSlipAdd')
             && $this->registerHook('paymentOptions')
             && $this->registerHook('displayPaymentReturn');
@@ -105,6 +106,8 @@ class Zru extends PaymentModule
      */
     public function uninstall()
     {
+        $this->deleteSurchargeProduct();
+
         return Configuration::deleteByName('ZRU_KEY')
             && Configuration::deleteByName('ZRU_SECRET_KEY')
             && Configuration::deleteByName('ZRU_TITLE')
@@ -350,15 +353,15 @@ class Zru extends PaymentModule
      * PrestaShop has created a credit slip (partial refund, standard refund or
      * product return) for an order: refund that amount in Zru.
      *
-     * The refund is only requested here. It is registered in the order (negative
-     * payment, "Refunded" status) by the sale_refund notification Zru sends,
+     * The refund is only requested here. It is registered in the order (table of
+     * refunds, "Refunded" status) by the sale_refund notification Zru sends,
      * so refunds made from the Zru panel are registered in the same way.
      *
      * @param array $params order, productList, qtyList
      */
     public function hookActionOrderSlipAdd($params)
     {
-        if (Configuration::get('ZRU_REFUND') != 'active' || !isset($params['order'])) {
+        if (!isset($params['order'])) {
             return;
         }
 
@@ -375,6 +378,11 @@ class Zru extends PaymentModule
 
         /* The merchant compensates the customer with a voucher: no money goes back */
         if ($this->isVoucherRefund()) {
+            return;
+        }
+
+        if (Configuration::get('ZRU_REFUND') != 'active') {
+            $this->reportRefund($order, $this->l('Credit slip created without refunding the payment in Zru: the option Refund in Zru is disabled.'), false);
             return;
         }
 
@@ -451,7 +459,13 @@ class Zru extends PaymentModule
     }
 
     /**
-     * Amount, tax included, of the credit slip just created for the order.
+     * Amount, tax included, of the credit slip just created for the order:
+     * its products and shipping, following what the merchant chose in the
+     * refund form when the order was paid with a voucher.
+     *
+     * The totals of the credit slip cannot be used as they are: depending on
+     * how prices are displayed PrestaShop takes the voucher out of the tax
+     * included or of the tax excluded column.
      *
      * @param Order $order
      * @return float
@@ -459,7 +473,8 @@ class Zru extends PaymentModule
     private function getLastOrderSlipAmount($order)
     {
         $slip = Db::getInstance()->getRow(
-            'SELECT `total_products_tax_incl`, `total_shipping_tax_incl`
+            'SELECT `id_order_slip`, `total_products_tax_incl`, `total_products_tax_excl`,
+                `total_shipping_tax_incl`, `amount`, `order_slip_type`
             FROM `' . _DB_PREFIX_ . 'order_slip`
             WHERE `id_order` = ' . (int) $order->id . '
             ORDER BY `id_order_slip` DESC',
@@ -469,15 +484,50 @@ class Zru extends PaymentModule
             return 0.0;
         }
 
-        return (float) Tools::ps_round(
-            (float) $slip['total_products_tax_incl'] + (float) $slip['total_shipping_tax_incl'],
-            2
+        $products = (float) Db::getInstance()->getValue(
+            'SELECT SUM(`total_price_tax_incl`) FROM `' . _DB_PREFIX_ . 'order_slip_detail`
+            WHERE `id_order_slip` = ' . (int) $slip['id_order_slip'],
+            false
+        );
+        $slipAmount = (float) $slip['amount'];
+
+        if ((int) $slip['order_slip_type'] === 1) {
+            /* "Product prices, excluding the amount of the initial voucher" */
+            $products = max(0.0, $products - (float) $order->total_discounts_tax_incl);
+        } elseif ((int) $slip['order_slip_type'] === 2
+            && abs($slipAmount - (float) $slip['total_products_tax_incl']) > 0.005
+            && abs($slipAmount - (float) $slip['total_products_tax_excl']) > 0.005) {
+            /* The merchant typed the amount to refund for the products */
+            $products = max(0.0, $slipAmount);
+        }
+
+        return (float) Tools::ps_round($products + (float) $slip['total_shipping_tax_incl'], 2);
+    }
+
+    /**
+     * Table with the refunds of the Zru payments. It is kept when the module
+     * is uninstalled, so a later install still knows what has been refunded.
+     *
+     * @return bool
+     */
+    public function installRefundTable()
+    {
+        return (bool) Db::getInstance()->execute(
+            'CREATE TABLE IF NOT EXISTS `' . _DB_PREFIX_ . 'zru_refund` (
+                `id_zru_refund` INT(10) UNSIGNED NOT NULL AUTO_INCREMENT,
+                `id_order` INT(10) UNSIGNED NOT NULL,
+                `sale_id` VARCHAR(64) NOT NULL,
+                `amount` DECIMAL(20,6) NOT NULL,
+                `date_add` DATETIME NOT NULL,
+                PRIMARY KEY (`id_zru_refund`),
+                KEY `id_order` (`id_order`)
+            ) ENGINE=' . _MYSQL_ENGINE_ . ' DEFAULT CHARSET=utf8'
         );
     }
 
     /**
      * Zru payment of an order: sale id, amount paid and amount already
-     * refunded. Refunds are stored as negative payments of the same sale.
+     * refunded (the refunds registered in the table of the module).
      *
      * @param Order $order
      * @return array sale_id, paid, refunded
@@ -488,26 +538,92 @@ class Zru extends PaymentModule
 
         foreach ($order->getOrderPaymentCollection() as $orderPayment) {
             $transactionId = (string) $orderPayment->transaction_id;
-            if ($transactionId === '') {
+            if ($transactionId === '' || (float) $orderPayment->amount <= 0) {
                 continue;
             }
-            if ($totals['sale_id'] === '' && (float) $orderPayment->amount > 0) {
+            if ($totals['sale_id'] === '') {
                 $totals['sale_id'] = $transactionId;
             }
-            if ($transactionId !== $totals['sale_id']) {
-                continue;
-            }
-            if ((float) $orderPayment->amount > 0) {
+            if ($transactionId === $totals['sale_id']) {
                 $totals['paid'] += (float) $orderPayment->amount;
-            } else {
-                $totals['refunded'] -= (float) $orderPayment->amount;
             }
+        }
+
+        if ($totals['sale_id'] !== '') {
+            $totals['refunded'] = (float) Db::getInstance()->getValue(
+                'SELECT SUM(`amount`) FROM `' . _DB_PREFIX_ . 'zru_refund`
+                WHERE `id_order` = ' . (int) $order->id . ' AND `sale_id` = \'' . pSQL($totals['sale_id']) . '\''
+            );
         }
 
         $totals['paid'] = (float) Tools::ps_round($totals['paid'], 2);
         $totals['refunded'] = (float) Tools::ps_round($totals['refunded'], 2);
 
         return $totals;
+    }
+
+    /**
+     * Register a refund of the Zru payment of an order.
+     *
+     * @param Order $order
+     * @param string $saleId
+     * @param float $amount
+     * @return bool
+     */
+    public function addRefund($order, $saleId, $amount)
+    {
+        return (bool) Db::getInstance()->insert('zru_refund', array(
+            'id_order' => (int) $order->id,
+            'sale_id' => pSQL($saleId),
+            'amount' => (float) $amount,
+            'date_add' => date('Y-m-d H:i:s'),
+        ));
+    }
+
+    /**
+     * Add a private note to the messages of the order page of the back
+     * office. The customer never sees it and no email is sent.
+     *
+     * @param Order $order
+     * @param string $text
+     * @return bool
+     */
+    public function addOrderNote($order, $text)
+    {
+        try {
+            $customer = new Customer((int) $order->id_customer);
+            if (!Validate::isLoadedObject($customer)) {
+                return false;
+            }
+
+            $threadId = (int) CustomerThread::getIdCustomerThreadByEmailAndIdOrder($customer->email, (int) $order->id);
+            if (!$threadId) {
+                $thread = new CustomerThread();
+                $thread->id_contact = 0;
+                $thread->id_customer = (int) $order->id_customer;
+                $thread->id_shop = (int) $order->id_shop;
+                $thread->id_order = (int) $order->id;
+                $thread->id_lang = (int) $order->id_lang;
+                $thread->email = $customer->email;
+                /* Closed: it is not a request waiting for an answer */
+                $thread->status = 'closed';
+                $thread->token = Tools::passwdGen(12);
+                if (!$thread->add()) {
+                    return false;
+                }
+                $threadId = (int) $thread->id;
+            }
+
+            $message = new CustomerMessage();
+            $message->id_customer_thread = $threadId;
+            $message->id_employee = 0;
+            $message->message = Tools::substr(strip_tags((string) $text), 0, 1000);
+            $message->private = 1;
+
+            return (bool) $message->add();
+        } catch (\Exception $e) {
+            return false;
+        }
     }
 
     /**
@@ -559,6 +675,81 @@ class Zru extends PaymentModule
             } elseif (!$isError && isset($controller->confirmations) && is_array($controller->confirmations)) {
                 $controller->confirmations[] = $message;
             }
+        }
+    }
+
+    /**
+     * Product used to add the payment method surcharge to an order as a line
+     * of its own. It is hidden from the catalog and created the first time a
+     * surcharge is paid. Its tax rule can be changed in the catalog.
+     *
+     * @return int product id, 0 when it cannot be created
+     */
+    public function getSurchargeProductId()
+    {
+        $productId = (int) Configuration::get('ZRU_SURCHARGE_PRODUCT');
+        if ($productId) {
+            $product = new Product($productId);
+            if (Validate::isLoadedObject($product)) {
+                return $productId;
+            }
+        }
+
+        $homeCategory = (int) Configuration::get('PS_HOME_CATEGORY');
+
+        $product = new Product();
+        foreach (Language::getLanguages(false) as $language) {
+            $product->name[(int) $language['id_lang']] = $language['iso_code'] === 'es'
+                ? 'Recargo por método de pago'
+                : 'Payment method surcharge';
+            $product->link_rewrite[(int) $language['id_lang']] = 'zru-payment-method-surcharge';
+        }
+        $product->price = 0;
+        $product->id_tax_rules_group = 0;
+        $product->is_virtual = 1;
+        if (property_exists($product, 'product_type')) {
+            $product->product_type = 'virtual';
+        }
+        $product->visibility = 'none';
+        $product->indexed = 0;
+        $product->active = 1;
+        $product->available_for_order = 1;
+        $product->minimal_quantity = 1;
+        $product->id_category_default = $homeCategory;
+
+        if (!$product->add()) {
+            return 0;
+        }
+        if ($homeCategory) {
+            $product->addToCategories(array($homeCategory));
+        }
+        /* Never out of stock: it must not send the order to backorder */
+        StockAvailable::setProductOutOfStock((int) $product->id, 1);
+        StockAvailable::setQuantity((int) $product->id, 0, 1000000);
+
+        Configuration::updateValue('ZRU_SURCHARGE_PRODUCT', (int) $product->id);
+
+        return (int) $product->id;
+    }
+
+    /**
+     * Remove the surcharge product when the module is uninstalled. The orders
+     * that already have it keep their line.
+     */
+    private function deleteSurchargeProduct()
+    {
+        try {
+            $productId = (int) Configuration::get('ZRU_SURCHARGE_PRODUCT');
+            if ($productId) {
+                $product = new Product($productId);
+                /* Only if it still looks like the product the module created */
+                if (Validate::isLoadedObject($product) && $product->is_virtual && $product->visibility === 'none') {
+                    $product->delete();
+                }
+            }
+            Configuration::deleteByName('ZRU_SURCHARGE_PRODUCT');
+        } catch (\Exception $e) {
+            /* The module must be uninstalled even if the product cannot be removed */
         }
     }
 

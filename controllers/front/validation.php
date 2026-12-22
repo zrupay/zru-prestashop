@@ -137,9 +137,18 @@ class ZruValidationModuleFrontController extends ModuleFrontController
         $this->context->currency = $cartCurrency;
         $this->context->language = new Language((int) $cart->id_lang);
 
+        /* Paid more than the cart total: Zru has added the surcharge of the
+           payment method chosen by the customer. It becomes a line of the order. */
+        $cartTotal = (float) $cart->getOrderTotal(true, Cart::BOTH);
+        $surcharge = (float) Tools::ps_round($amount - $cartTotal, 2);
+        if ($surcharge > 0) {
+            $cart = $this->addSurcharge($cart, $surcharge, $amount, $transactionId);
+            $this->context->cart = $cart;
+            $cartTotal = (float) $cart->getOrderTotal(true, Cart::BOTH);
+        }
+
         /* PrestaShop itself creates the order as "Payment error" when the
            amount paid differs from the cart total; leave a trace of it. */
-        $cartTotal = (float) $cart->getOrderTotal(true, Cart::BOTH);
         if (number_format($cartTotal, 2, '.', '') !== number_format($amount, 2, '.', '')) {
             $this->log(sprintf(
                 'transaction %s paid %s but the cart total is %s.',
@@ -149,13 +158,25 @@ class ZruValidationModuleFrontController extends ModuleFrontController
             ), 3, $cartId);
         }
 
+        $paymentMethod = $this->getPaymentMethodName($json);
+        $card = $this->getCardName($json);
+
+        $orderMessage = sprintf(
+            'Zru transaction ID: %s. Zru sale ID: %s. Payment method: %s. Card: %s. Payment method surcharge: %s.',
+            $transactionId,
+            $saleId !== '' ? $saleId : '-',
+            $paymentMethod !== '' ? $paymentMethod : '-',
+            $card !== '' ? $card : '-',
+            $surcharge > 0 ? number_format($surcharge, 2, '.', '') : '-'
+        );
+
         try {
             $this->module->validateOrder(
                 (int) $cart->id,
                 $orderState,
                 $amount,
-                $this->module->displayName,
-                sprintf('Zru transaction ID: %s. Zru sale ID: %s.', $transactionId, $saleId !== '' ? $saleId : '-'),
+                $paymentMethod !== '' ? $this->module->displayName . ' (' . $paymentMethod . ')' : $this->module->displayName,
+                $orderMessage,
                 /* The order payment keeps the sale id: it is what a refund needs */
                 array('transaction_id' => $saleId !== '' ? $saleId : $transactionId),
                 (int) $cart->id_currency,
@@ -175,12 +196,246 @@ class ZruValidationModuleFrontController extends ModuleFrontController
             $this->exitWithResponse(500, 'Unable to create the order.');
         }
 
+        /* validateOrder() keeps the message where the order page no longer
+           shows it: leave it as a private note too */
+        $order = new Order((int) $this->module->currentOrder);
+        if (Validate::isLoadedObject($order)) {
+            $this->module->addOrderNote($order, $orderMessage);
+        }
+
         $this->exitWithResponse(200, 'OK');
     }
 
     /**
-     * Register a refund in the order: a negative payment with the sale id
-     * and, once the whole payment has been refunded, the "Refunded" status.
+     * Add the payment method surcharge to the cart, as a product whose price
+     * (only for this cart) is the surcharge, so PrestaShop creates the order
+     * with a line for it and with totals, invoice and emails that match the
+     * amount paid.
+     *
+     * A discount that also applies to the surcharge is made up for in the
+     * price of the line. The surcharge can change other amounts of the cart
+     * too (shipping by price range, discounts with a minimum amount...): when
+     * the total cannot be made equal to the amount paid the surcharge is
+     * removed again and PrestaShop creates the order as "Payment error".
+     *
+     * @param Cart $cart
+     * @param float $surcharge tax included
+     * @param float $amount amount paid
+     * @param string $transactionId
+     * @return Cart cart to create the order from
+     */
+    private function addSurcharge($cart, $surcharge, $amount, $transactionId)
+    {
+        $cartId = (int) $cart->id;
+        $specificPrice = null;
+        $productId = 0;
+
+        try {
+            $productId = (int) $this->module->getSurchargeProductId();
+            if (!$productId) {
+                throw new \Exception('the surcharge product could not be created');
+            }
+
+            /* The surcharge includes taxes: take out those of the product, if any */
+            $product = new Product($productId);
+            $taxAddressType = Configuration::get('PS_TAX_ADDRESS_TYPE') === 'id_address_invoice'
+                ? 'id_address_invoice'
+                : 'id_address_delivery';
+            $taxAddress = new Address((int) $cart->{$taxAddressType});
+            $taxRate = (float) $product->getTaxesRate($taxAddress);
+
+            StockAvailable::setQuantity($productId, 0, 1000000);
+
+            $specificPrice = new SpecificPrice();
+            $specificPrice->id_product = $productId;
+            $specificPrice->id_product_attribute = 0;
+            $specificPrice->id_cart = $cartId;
+            $specificPrice->id_shop = 0;
+            $specificPrice->id_shop_group = 0;
+            $specificPrice->id_currency = (int) $cart->id_currency;
+            $specificPrice->id_country = 0;
+            $specificPrice->id_group = 0;
+            $specificPrice->id_customer = 0;
+            $specificPrice->price = Tools::ps_round($surcharge / (1 + $taxRate / 100), 6);
+            $specificPrice->from_quantity = 1;
+            $specificPrice->reduction = 0;
+            $specificPrice->reduction_tax = 1;
+            $specificPrice->reduction_type = 'amount';
+            $specificPrice->from = '0000-00-00 00:00:00';
+            $specificPrice->to = '0000-00-00 00:00:00';
+            if (!$specificPrice->add()) {
+                throw new \Exception('the surcharge price could not be saved');
+            }
+
+            if ($cart->updateQty(1, $productId) !== true) {
+                throw new \Exception('the surcharge could not be added to the cart');
+            }
+
+            $cart = $this->reloadCart($cartId);
+            $newTotal = (float) $cart->getOrderTotal(true, Cart::BOTH);
+
+            /* A discount that also applies to the surcharge (a percentage
+               voucher, for example) leaves the total below the amount paid:
+               raise the price of the line until the total is the amount paid. */
+            $baseTotal = $amount - $surcharge;
+            $linePrice = $surcharge;
+            for ($attempt = 0; $attempt < 5 && !$this->sameAmount($newTotal, $amount); ++$attempt) {
+                $added = $newTotal - $baseTotal;
+                if ($added <= 0) {
+                    break;
+                }
+                $missing = $amount - $newTotal;
+                $linePrice = $attempt === 0
+                    ? (float) Tools::ps_round($linePrice * $surcharge / $added, 2)
+                    : (float) Tools::ps_round($linePrice + ($missing > 0 ? 0.01 : -0.01), 2);
+                if ($linePrice <= 0) {
+                    break;
+                }
+
+                $specificPrice->price = Tools::ps_round($linePrice / (1 + $taxRate / 100), 6);
+                if (!$specificPrice->update()) {
+                    throw new \Exception('the surcharge price could not be updated');
+                }
+                SpecificPrice::flushCache();
+                Product::flushPriceCache();
+
+                $cart = $this->reloadCart($cartId);
+                $newTotal = (float) $cart->getOrderTotal(true, Cart::BOTH);
+            }
+
+            if (!$this->sameAmount($newTotal, $amount)) {
+                throw new \Exception(sprintf(
+                    'with the surcharge the cart total is %s, not the amount paid',
+                    number_format($newTotal, 2, '.', '')
+                ));
+            }
+
+            if (!$this->sameAmount($linePrice, $surcharge)) {
+                $this->log(sprintf(
+                    'the surcharge line of the transaction %s is %s instead of %s to make up for the discounts of the cart.',
+                    $transactionId,
+                    number_format($linePrice, 2, '.', ''),
+                    number_format($surcharge, 2, '.', '')
+                ), 1, $cartId);
+            }
+
+            $this->log(sprintf(
+                'payment method surcharge of %s added to the order (transaction %s).',
+                number_format($surcharge, 2, '.', ''),
+                $transactionId
+            ), 1, $cartId);
+
+            return $cart;
+        } catch (\Exception $e) {
+            /* Leave the cart as the customer left it */
+            try {
+                if ($productId) {
+                    $cart->deleteProduct($productId);
+                }
+                if ($specificPrice && $specificPrice->id) {
+                    $specificPrice->delete();
+                }
+            } catch (\Exception $cleanupError) {
+                /* Nothing else can be done here */
+            }
+            $this->log(sprintf(
+                'unable to add the payment method surcharge of %s to the order of the transaction %s (%s).',
+                number_format($surcharge, 2, '.', ''),
+                $transactionId,
+                $e->getMessage()
+            ), 3, $cartId);
+
+            return $this->reloadCart($cartId);
+        }
+    }
+
+    /**
+     * @param float $a
+     * @param float $b
+     * @return bool both amounts are the same to the cent
+     */
+    private function sameAmount($a, $b)
+    {
+        return number_format((float) $a, 2, '.', '') === number_format((float) $b, 2, '.', '');
+    }
+
+    /**
+     * Load the cart again, without the products, packages and delivery
+     * options PrestaShop keeps cached from before the cart was changed.
+     *
+     * @param int $cartId
+     * @return Cart
+     */
+    private function reloadCart($cartId)
+    {
+        $cart = new Cart((int) $cartId);
+        $this->context->cart = $cart;
+        $cart->getPackageList(true);
+        $cart->getDeliveryOptionList(null, true);
+
+        return $cart;
+    }
+
+    /**
+     * Payment method used by the customer: the name of the gateway
+     * (_gateway.name) or, when Zru does not send it, the card brand. It is
+     * informative only: the fields starting with "_" are not covered by the
+     * notification signature.
+     *
+     * @param array $json notification payload
+     * @return string
+     */
+    private function getPaymentMethodName(array $json)
+    {
+        $name = $this->getPayloadText($json, '_gateway', array('name'));
+        if ($name === '') {
+            $name = $this->getPayloadText($json, '_method', array('brand'));
+        }
+
+        return $name;
+    }
+
+    /**
+     * Card used in the payment (brand and masked number), when Zru sends it.
+     *
+     * @param array $json notification payload
+     * @return string
+     */
+    private function getCardName(array $json)
+    {
+        return $this->getPayloadText($json, '_method', array('brand', 'masked'));
+    }
+
+    /**
+     * Join some text fields of an object of the notification, cleaned to be
+     * stored in the order.
+     *
+     * @param array $json notification payload
+     * @param string $key object of the payload
+     * @param array $fields fields of the object
+     * @return string
+     */
+    private function getPayloadText(array $json, $key, array $fields)
+    {
+        if (!isset($json[$key]) || !is_object($json[$key])) {
+            return '';
+        }
+
+        $parts = array();
+        foreach ($fields as $field) {
+            if (isset($json[$key]->{$field}) && is_scalar($json[$key]->{$field})) {
+                $parts[] = trim((string) $json[$key]->{$field});
+            }
+        }
+        $text = preg_replace('/[<>={}]/', '', strip_tags(implode(' ', array_filter($parts))));
+
+        return Tools::substr(trim($text), 0, 60);
+    }
+
+    /**
+     * Register a refund in the order: a row in the table of refunds, a
+     * private note and, once the whole payment has been refunded, the
+     * "Refunded" status.
      *
      * @param ZRU\NotificationData $notificationData signature already verified
      */
@@ -231,19 +486,16 @@ class ZruValidationModuleFrontController extends ModuleFrontController
         }
 
         try {
-            $currency = new Currency((int) $order->id_currency);
-
-            $orderPayment = new OrderPayment();
-            $orderPayment->order_reference = $order->reference;
-            $orderPayment->id_currency = (int) $order->id_currency;
-            $orderPayment->conversion_rate = Validate::isLoadedObject($currency) ? (float) $currency->conversion_rate : 1;
-            $orderPayment->payment_method = $this->module->displayName;
-            $orderPayment->transaction_id = $saleId;
-            $orderPayment->amount = -$amount;
-            $orderPayment->date_add = date('Y-m-d H:i:s');
-            if (!$orderPayment->add()) {
-                throw new \Exception('the refund payment could not be saved');
+            if (!$this->module->addRefund($order, $saleId, $amount)) {
+                throw new \Exception('the refund could not be saved');
             }
+            $this->module->addOrderNote($order, sprintf(
+                'Zru: refund of %s registered (sale %s). Refunded so far: %s of %s.',
+                number_format($amount, 2, '.', ''),
+                $saleId,
+                number_format($refunded, 2, '.', ''),
+                number_format($payments['paid'], 2, '.', '')
+            ));
 
             if ($refunded >= $payments['paid']) {
                 $refundState = (int) Configuration::get('PS_OS_REFUND');

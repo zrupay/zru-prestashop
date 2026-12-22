@@ -40,3 +40,4 @@ $_MODULE['<{zru}prestashop>zru_5e4540aa27f4ab888d198882ae41330a'] = 'La devoluci
 $_MODULE['<{zru}prestashop>zru_1028cc10ce1a22e931bab8d65f91ef54'] = 'La devolución no se ha enviado a Zru: la configuración del módulo está incompleta.';
 $_MODULE['<{zru}prestashop>zru_663eedcee7fc218261ad4d2a26128bb6'] = 'Zru ha rechazado la devolución de %1$s: %2$s. La factura de abono se ha creado pero no se ha devuelto dinero.';
 $_MODULE['<{zru}prestashop>zru_b9efa06f6342db8c9fa5096e65e75c4c'] = 'Devolución de %s enviada a Zru.';
+$_MODULE['<{zru}prestashop>zru_b40a1ea04330a27b37a35c779dc834f9'] = 'Abono creado sin devolver el pago en Zru: la opción Devolver en Zru está desactivada.';

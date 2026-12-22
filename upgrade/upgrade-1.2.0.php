@@ -32,8 +32,9 @@ if (!defined('_PS_VERSION_')) {
 }
 
 /**
- * 1.2.0: refunds. Registers the hook that listens to the credit slips of
- * PrestaShop in shops that already had the module installed.
+ * 1.2.0: refunds. Creates the table of refunds and registers the hook that
+ * listens to the credit slips of PrestaShop in shops that already had the
+ * module installed.
  *
  * @param Zru $module
  * @return bool
@@ -44,5 +45,6 @@ function upgrade_module_1_2_0($module)
         Configuration::updateValue('ZRU_REFUND', 'active');
     }
 
-    return (bool) $module->registerHook('actionOrderSlipAdd');
+    return $module->installRefundTable()
+        && (bool) $module->registerHook('actionOrderSlipAdd');
 }

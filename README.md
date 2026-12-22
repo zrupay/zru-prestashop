@@ -49,12 +49,25 @@ The payment option only appears on the checkout when the module is fully configu
 
 Notification problems (invalid signature, amount mismatch, a second payment for an order that already exists) are written to **Advanced Parameters > Logs** with the `Zru:` prefix.
 
+## Payment method surcharges
+
+Zru can add a surcharge to specific payment methods. When the amount paid is higher than the cart total, the module adds the difference to the order as a line called **Payment method surcharge**, so the order total, the invoice and the confirmation email match what the customer paid.
+
+- The line uses a product hidden from the catalog ("Payment method surcharge"), created automatically the first time a surcharge is paid. Do not delete it.
+- If a discount of the cart also applies to the surcharge (a percentage voucher, for example), the price of the line is raised to make up for it, so the order total is the amount paid: with a 10 % voucher a surcharge of 3.00 is shown as a line of 3.33 with 0.33 more of discount.
+- The surcharge is taken as a tax-included amount. By default the product has no tax rule; assign one to it in the catalog if you need the tax of the surcharge broken down in the invoice.
+- If adding the surcharge changes other amounts of the cart (shipping by price range, a discount with a minimum amount...) and the total no longer matches the amount paid, the surcharge is not added and PrestaShop creates the order as **Payment error**. The reason is written to the logs.
+- The payment method used by the customer is shown with the payment of the order, for example `Zru (Bizum)`, and kept in the order messages. For card payments the messages also keep the card brand and masked number.
+- The surcharge can be refunded like any other line of the order.
+
 ## Refunds
 
 Refunds use the native refund tools of PrestaShop. In the order page of the back office use **Partial refund**, **Standard refund** or **Return products**: when PrestaShop creates the credit slip, the module refunds that amount (products and shipping, tax included) in Zru.
 
 - The result is shown at the top of the order page and written to the logs.
-- Zru then notifies the shop, and the module registers the refund in the order as a negative payment. When the whole payment has been refunded the order changes to **Refunded**. Refunds made from the Zru panel are registered in the same way, although they do not create a credit slip.
+- Zru then notifies the shop, and the module registers the refund and leaves a private note in the messages of the order. When the whole payment has been refunded the order changes to **Refunded**. Refunds made from the Zru panel are registered in the same way, although they do not create a credit slip.
+- When the order was paid with a discount voucher, the amount refunded follows the option chosen in the refund form: the product prices, the product prices minus the voucher, or the amount you type.
+- The module never refunds more than what was paid.
 - If you choose to compensate the customer with a **voucher**, no money is refunded in Zru.
 - If Zru rejects the refund, the credit slip stays created in PrestaShop but no money is refunded: the error is shown and logged so you can solve it.
 - Set **Refund in Zru** to disabled to create credit slips without refunding the payment.
@@ -91,6 +104,7 @@ The returned keys are merged into `extra`. A value can be anything that can be e
 
 - Refunds from the native refund tools of PrestaShop: the payment is refunded in Zru when a credit slip is created, and the `sale_refund` notification registers it in the order.
 - New "Refund in Zru" setting.
+- Payment method surcharges are added to the order as a line of their own, and the payment method used is shown with the order payment.
 
 ### 1.1.0
 

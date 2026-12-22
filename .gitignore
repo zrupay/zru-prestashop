@@ -6,3 +6,6 @@
 .project
 .settings/
 .DS_Store
+
+# Caché de configuración que genera PrestaShop al instalar el módulo
+config_*.xml
