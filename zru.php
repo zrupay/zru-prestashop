@@ -51,7 +51,7 @@ class Zru extends PaymentModule
     {
         $this->name = 'zru';
         $this->tab = 'payments_gateways';
-        $this->version = '1.2.0';
+        $this->version = '1.2.1';
         $this->author = 'Zru';
         $this->module_key = '26f33953dc3c6c678b10fb0314dc92b2';
         $this->currencies = true;

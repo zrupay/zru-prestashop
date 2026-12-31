@@ -86,10 +86,12 @@ class ZruValidationModuleFrontController extends ModuleFrontController
             $this->processRefund($notificationData);
         }
 
-        /* Only a completed payment creates the order */
+        /* Only a completed payment creates the order. "fail" is read into a
+           variable: empty() on a magic property does not call __get() */
+        $fail = $notificationData->fail;
         if ($notificationData->notification_type !== 'sale_created'
             || !$notificationData->isStatusDone()
-            || !empty($notificationData->fail)) {
+            || !empty($fail)) {
             $this->exitWithResponse(200, 'Notification ignored: not a completed payment.');
         }
 
@@ -441,7 +443,14 @@ class ZruValidationModuleFrontController extends ModuleFrontController
      */
     private function processRefund($notificationData)
     {
-        if (!empty($notificationData->fail) || !$notificationData->isSaleRefund()) {
+        /* Zru sends sale_refund with "fail" when a refund has failed */
+        $fail = $notificationData->fail;
+        if (!empty($fail) || !$notificationData->isSaleRefund()) {
+            $this->log(sprintf(
+                'refund notification of the sale %s ignored (fail %s): not a completed refund.',
+                (string) $notificationData->sale_id,
+                !empty($fail) && is_scalar($fail) ? (string) $fail : '-'
+            ), 2, (int) $notificationData->order_id);
             $this->exitWithResponse(200, 'Notification ignored: not a completed refund.');
         }
 

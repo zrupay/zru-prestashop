@@ -100,6 +100,11 @@ The returned keys are merged into `extra`. A value can be anything that can be e
 
 ## Changelog
 
+### 1.2.1
+
+- Fix: a `sale_refund` notification of a failed refund was registered in the order as a completed refund. The `fail` field of the notifications is now read correctly, both for refunds and for payments.
+- Bundled ZRU library updated to zru-php 1.1.1.
+
 ### 1.2.0
 
 - Refunds from the native refund tools of PrestaShop: the payment is refunded in Zru when a credit slip is created, and the `sale_refund` notification registers it in the order.

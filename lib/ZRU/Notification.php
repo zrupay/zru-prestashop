@@ -47,6 +47,16 @@ class NotificationData
 
     public function __construct($payload, $zru) 
     {
+        // Accept objects from json_decode() without the associative flag
+        if (is_object($payload)) {
+            $payload = (array)$payload;
+        }
+        if (!is_array($payload)) {
+            throw new \InvalidArgumentException(
+                'NotificationData payload must be an array, ' . gettype($payload) . ' given'
+            );
+        }
+
         $this->payload = $payload;
         $this->zru = $zru;        
     }
@@ -75,6 +85,28 @@ class NotificationData
                     ' on line ' . $trace[0]['line'],
                     E_USER_NOTICE);
                 return null;
+        }
+    }
+
+    // Lets isset() and empty() work on the properties served by __get().
+    // Virtual properties are answered from the payload, without calling the API.
+    public function __isset($name)
+    {
+        // Read the type straight from the payload: going through __get()
+        // would raise a notice when the notification has no type
+        $type = isset($this->payload['type']) ? $this->payload['type'] : null;
+
+        switch ($name) {
+            case 'transaction':
+                return $type === self::TYPE_TRANSACTION;
+            case 'subscription':
+                return $type === self::TYPE_SUBSCRIPTION;
+            case 'authorization':
+                return $type === self::TYPE_AUTHORIZATION;
+            case 'sale':
+                return isset($this->payload['sale_id']);
+            default:
+                return isset($this->payload[$name]);
         }
     }
 
